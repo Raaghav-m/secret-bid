@@ -1,0 +1,258 @@
+// shadow-bids-auction.compact
+pragma language_version >= 0.16.0;
+
+import CompactStandardLibrary;
+
+export {Auction, BidCommitment, AuctionStatus};
+
+enum AuctionStatus {open, closed, settled};
+
+/* @auctions: Mapping auctionId --> Auction -> keeps track of all auctions */
+export ledger auctions: Map<Bytes<32>, Auction>;
+
+/* Tracks bid commitments anonymously using MerkleTree */
+export ledger bidCommitments: MerkleTree<100, Bytes<32>>;
+
+/* Tracks revealed bids to prevent double revelation */
+export ledger revealedBids: MerkleTree<100, Bytes<32>>;
+
+struct Auction {
+    id: Bytes<32>;
+    title: Opaque<"string">;
+    description: Opaque<"string">;
+    minBid: Uint<64>;
+    maxBid: Uint<64>;
+    currentHighestBid: Uint<64>;
+    currentWinner: Bytes<32>;
+    auctionEndTime: Uint<64>;
+    status: AuctionStatus;
+    totalBids: Uint<128>;
+    totalRevealed: Uint<128>;
+}
+
+struct BidCommitment {
+    bidderId: Bytes<32>;
+    bidAmount: Uint<64>;
+    auctionId: Bytes<32>;
+    secretKey: Bytes<32>;
+}
+
+/* Enable utilization of off-chain generated secret key for commitment generation */
+witness local_secret_key(): Bytes<32>;
+witness local_bid_amount(): Uint<64>;
+witness local_auction_id(): Bytes<32>;
+
+/* Generates proof for a bidder to show that they committed a bid */
+witness findBidCommitment(commitment: Bytes<32>): MerkleTreePath<100, Bytes<32>>;
+
+/* Generates proof for a bidder to show that they revealed their bid */
+witness findRevealedBid(bidderId: Bytes<32>): MerkleTreePath<100, Bytes<32>>;
+
+/* Check if auction has expired */
+witness confirm_auction_expiration(endTime: Uint<64>, currentTime: Uint<64>): Boolean;
+
+/* Generate commitment hash for a bid */
+witness generateBidCommitment(bidderId: Bytes<32>, bidAmount: Uint<64>, auctionId: Bytes<32>, secretKey: Bytes<32>): Bytes<32>;
+
+/* Generate bidder public key from secret key */
+witness generateBidderPK(secretKey: Bytes<32>): Bytes<32>;
+
+// Constructor - initialize auction
+export circuit createAuction(
+    _auctionId: Bytes<32>,
+    _title: Opaque<"string">,
+    _description: Opaque<"string">,
+    _minBid: Uint<64>,
+    _maxBid: Uint<64>,
+    _duration: Uint<64>,
+    _currentTime: Uint<64>
+): [] {
+    const disclosedId = disclose(_auctionId);
+    assert(!auctions.member(disclosedId), "Auction with same ID already exists");
+    
+    const newAuction = Auction{
+        ...default<Auction>,
+        id: disclosedId,
+        title: disclose(_title),
+        description: disclose(_description),
+        minBid: disclose(_minBid),
+        maxBid: disclose(_maxBid),
+        currentHighestBid: 0,
+        auctionEndTime: disclose(_duration),
+        status: AuctionStatus.open,
+        totalBids: 0,
+        totalRevealed: 0
+    };
+    
+    auctions.insert(disclosedId, newAuction);
+}
+
+// Commit a bid (Phase 1)
+export circuit commitBid(): [] {
+    const auctionId = local_auction_id();
+    const disclosedId = disclose(auctionId);
+    
+    // Verify auction exists and is open
+    assert(auctions.member(disclosedId), "Auction does not exist");
+    const auction = auctions.lookup(disclosedId);
+    assert(auction.status == AuctionStatus.open, "Auction is not open");
+    
+    // Check if auction has expired
+    const isActive = confirm_auction_expiration(auction.auctionEndTime, auction.auctionEndTime);
+    assert(isActive, "Auction has ended");
+    
+    // Verify bid amount is within allowed range
+    const bidAmount = local_bid_amount();
+    assert(bidAmount >= auction.minBid, "Bid too low");
+    assert(bidAmount <= auction.maxBid, "Bid too high");
+    
+    // Generate bidder ID from secret key
+    const bidderId = generateBidderPK(disclose(local_secret_key()));
+    
+    // Generate commitment hash
+    const commitment = generateBidCommitment(
+        bidderId,
+        bidAmount,
+        auctionId,
+        local_secret_key()
+    );
+    
+    // Add commitment to MerkleTree
+    bidCommitments.insert(disclose(commitment));
+    
+    // Update auction bid count
+    const updatedAuction = Auction{
+        ...auction,
+        totalBids: (auction.totalBids + 1) as Uint<128>
+    };
+    
+    auctions.insert(disclosedId, updatedAuction);
+}
+
+// Reveal a bid (Phase 2)
+export circuit revealBid(): [] {
+    const auctionId = local_auction_id();
+    const disclosedId = disclose(auctionId);
+    
+    // Verify auction exists and is closed
+    assert(auctions.member(disclosedId), "Auction does not exist");
+    const auction = auctions.lookup(disclosedId);
+    assert(auction.status == AuctionStatus.closed, "Auction not closed");
+    
+    // Get bid details
+    const bidAmount = local_bid_amount();
+    const secretKey = local_secret_key();
+    const bidderId = generateBidderPK(disclose(secretKey));
+    
+    // Generate commitment to verify it exists
+    const commitment = generateBidCommitment(
+        bidderId,
+        bidAmount,
+        auctionId,
+        secretKey
+    );
+    
+    // Verify commitment exists in MerkleTree
+    const path = disclose(findBidCommitment(disclose(commitment)));
+    assert(bidCommitments.checkRoot(merkleTreePathRoot<100, Bytes<32>>(path)), "Commitment not found");
+    
+    // Verify bid hasn't been revealed already
+    const revealedPath = disclose(findRevealedBid(bidderId));
+    assert(!revealedBids.checkRoot(merkleTreePathRoot<100, Bytes<32>>(revealedPath)), "Bid already revealed");
+    
+    // Mark bid as revealed
+    revealedBids.insert(disclose(bidderId));
+    
+    // Check if this is the highest bid
+    if (disclose(bidAmount) > auction.currentHighestBid) {
+        const updatedAuction = Auction{
+            ...auction,
+            currentHighestBid: disclose(bidAmount),
+            currentWinner: disclose(bidderId),
+            totalRevealed: (auction.totalRevealed + 1) as Uint<128>
+        };
+        auctions.insert(disclosedId, updatedAuction);
+    } else {
+        const updatedAuction = Auction{
+            ...auction,
+            totalRevealed: (auction.totalRevealed + 1) as Uint<128>
+        };
+        auctions.insert(disclosedId, updatedAuction);
+    }
+}
+
+// Close auction (admin function)
+export circuit closeAuction(_auctionId: Bytes<32>): [] {
+    const disclosedId = disclose(_auctionId);
+    
+    // Verify auction exists and is open
+    assert(auctions.member(disclosedId), "Auction does not exist");
+    const auction = auctions.lookup(disclosedId);
+    assert(auction.status == AuctionStatus.open, "Auction not open");
+    
+    // Check if auction has expired
+    const isExpired = confirm_auction_expiration(auction.auctionEndTime, auction.auctionEndTime);
+    assert(isExpired, "Auction time not expired");
+    
+    // Close the auction
+    const updatedAuction = Auction{
+        ...auction,
+        status: AuctionStatus.closed
+    };
+    
+    auctions.insert(disclosedId, updatedAuction);
+}
+
+// Settle auction (transfer funds)
+export circuit settleAuction(_auctionId: Bytes<32>): [] {
+    const disclosedId = disclose(_auctionId);
+    
+    // Verify auction exists and is closed
+    assert(auctions.member(disclosedId), "Auction does not exist");
+    const auction = auctions.lookup(disclosedId);
+    assert(auction.status == AuctionStatus.closed, "Auction not closed");
+    
+    // Verify caller is the winner
+    const callerId = generateBidderPK(disclose(local_secret_key()));
+    assert(disclose(callerId) == auction.currentWinner, "Not the winner");
+    
+    // Mark auction as settled
+    const updatedAuction = Auction{
+        ...auction,
+        status: AuctionStatus.settled
+    };
+    
+    auctions.insert(disclosedId, updatedAuction);
+}
+
+// Helper circuit to get auction info
+export circuit getAuctionInfo(_auctionId: Bytes<32>): Auction {
+    const disclosedId = disclose(_auctionId);
+    assert(auctions.member(disclosedId), "Auction does not exist");
+    return auctions.lookup(disclosedId);
+}
+
+// Helper circuit to check if user has committed a bid
+export circuit hasCommittedBid(): Boolean {
+    const auctionId = local_auction_id();
+    const secretKey = local_secret_key();
+    const bidderId = generateBidderPK(disclose(secretKey));
+    const bidAmount = local_bid_amount();
+    
+    const commitment = generateBidCommitment(
+        bidderId,
+        bidAmount,
+        auctionId,
+        secretKey
+    );
+    
+    const path = disclose(findBidCommitment(disclose(commitment)));
+    return bidCommitments.checkRoot(merkleTreePathRoot<100, Bytes<32>>(path));
+}
+
+// Helper circuit to check if user has revealed their bid
+export circuit hasRevealedBid(): Boolean {
+    const bidderId = generateBidderPK(disclose(local_secret_key()));
+    const path = disclose(findRevealedBid(bidderId));
+    return revealedBids.checkRoot(merkleTreePathRoot<100, Bytes<32>>(path));
+}

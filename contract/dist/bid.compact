@@ -1,0 +1,309 @@
+// shadow-bids-auction.compact
+pragma language_version >= 0.16.0;
+
+import CompactStandardLibrary;
+
+export {Auction, BidCommitment, AuctionStatus};
+
+enum AuctionStatus {open, closed, settled};
+
+struct Auction {
+    id: Bytes<32>;
+    title: Opaque<"string">;
+    description: Opaque<"string">;
+    minBid: Uint<64>;
+    maxBid: Uint<64>;
+    currentWinner: Bytes<32>;
+    auctionEndTime: Uint<64>;
+    status: AuctionStatus;
+    totalBids: Uint<128>;
+    coinType: Bytes<32>;
+}
+
+struct BidCommitment {
+    bidderId: Bytes<32>;
+    bidAmount: Uint<64>;
+    auctionId: Bytes<32>;
+}
+
+/* @auctions: Mapping auctionId --> Auction -> keeps track of all auctions */
+export ledger auctions: Map<Bytes<32>, Auction>;
+
+/* @auctionFunds: Mapping coin.color --> QualifiedCoinInfo -> keeps track of locked funds */
+export ledger auctionFunds: Map<Bytes<32>, QualifiedCoinInfo>;
+
+/* Tracks bid commitments anonymously using MerkleTree */
+export ledger bidCommitments: MerkleTree<100, Bytes<32>>;
+
+/* Witness functions */
+witness local_secret_key(): Bytes<32>;
+witness local_bid_amount(): Uint<64>;
+witness local_auction_id(): Bytes<32>;
+witness current_block_time(): Uint<64>;
+witness confirm_auction_expiration(endTime: Uint<64>, currentTime: Uint<64>): Boolean;
+witness generateBidCommitment(bidderId: Bytes<32>, bidAmount: Uint<64>, auctionId: Bytes<32>, secretKey: Bytes<32>): Bytes<32>;
+witness generateBidderPK(secretKey: Bytes<32>): Bytes<32>;
+witness findBidCommitment(commitment: Bytes<32>): MerkleTreePath<100, Bytes<32>>;
+
+/* Witness functions for winner determination */
+witness getAllBids(auctionId: Bytes<32>): Vector<100, BidCommitment>;
+witness verifyBidCommitment(bidderId: Bytes<32>, bidAmount: Uint<64>, auctionId: Bytes<32>, secretKey: Bytes<32>): Boolean;
+witness findHighestBidder(bids: Vector<100, BidCommitment>): Bytes<32>;
+witness getBidAmount(auctionId: Bytes<32>, bidderId: Bytes<32>): Uint<64>;
+
+// Create a new auction
+export circuit createAuction(
+    _auctionId: Bytes<32>,
+    _title: Opaque<"string">,
+    _description: Opaque<"string">,
+    _minBid: Uint<64>,
+    _maxBid: Uint<64>,
+    _auctionEndTime: Uint<64>,
+    _coinType: Bytes<32>
+): [] {
+    const disclosedId = disclose(_auctionId);
+    assert(!auctions.member(disclosedId), "Auction with same ID already exists");
+
+    const newAuction = Auction{
+        ...default<Auction>,
+        id: disclosedId,
+        title: disclose(_title),
+        description: disclose(_description),
+        minBid: disclose(_minBid),
+        maxBid: disclose(_maxBid),
+        auctionEndTime: disclose(_auctionEndTime),
+        coinType: disclose(_coinType),
+        status: AuctionStatus.open,
+        totalBids: 0,
+        currentWinner: default<Bytes<32>>
+    };
+
+    auctions.insert(disclosedId, newAuction);
+}
+
+// Commit a bid with token locking (Phase 1)
+export circuit commitBid(coin: CoinInfo): [] {
+    const auctionId = local_auction_id();
+    const disclosedId = disclose(auctionId);
+    const disclosedCoin = disclose(coin);
+    
+    // Verify auction exists and is open
+    assert(auctions.member(disclosedId), "Auction does not exist");
+    const auction = auctions.lookup(disclosedId);
+    assert(auction.status == AuctionStatus.open, "Auction is not open");
+    
+    // Check if auction has expired
+    const currentTime = current_block_time();
+    const isActive = confirm_auction_expiration(auction.auctionEndTime, currentTime);
+    assert(isActive, "Auction has ended");
+    
+    // Verify bid amount is within allowed range
+    const bidAmount = local_bid_amount();
+    assert(bidAmount >= auction.minBid, "Bid too low");
+    assert(bidAmount <= auction.maxBid, "Bid too high");
+    
+    // Verify coin type matches auction requirements
+    assert(disclosedCoin.color == auction.coinType, "Wrong coin type for this auction");
+    assert(disclosedCoin.value >= bidAmount, "Insufficient funds provided");
+    
+    // Receive and lock the coins
+    receive(disclosedCoin);
+    
+    // Generate bidder ID from secret key
+    const bidderId = generateBidderPK(disclose(local_secret_key()));
+    
+    // Generate commitment hash
+    const commitment = generateBidCommitment(
+        bidderId,
+        bidAmount,
+        auctionId,
+        local_secret_key()
+    );
+    
+    // Add commitment to MerkleTree
+    bidCommitments.insert(disclose(commitment));
+    
+    // Lock funds in auction using protocolTVL pattern
+    const coinToInsert = auctionFunds.member(disclosedCoin.color) ? 
+        mergeCoinImmediate(auctionFunds.lookup(disclosedCoin.color), disclosedCoin) :
+        disclosedCoin;
+
+    auctionFunds.insertCoin(
+        disclosedCoin.color, 
+        coinToInsert, 
+        right<ZswapCoinPublicKey, ContractAddress>(kernel.self())
+    );
+    
+    // Update auction bid count
+    const updatedAuction = Auction{
+        ...auction,
+        totalBids: (auction.totalBids + 1) as Uint<128>
+    };
+    
+    auctions.insert(disclosedId, updatedAuction);
+}
+
+// Close auction and determine winner internally
+export circuit closeAuctionAndDetermineWinner(_auctionId: Bytes<32>): [] {
+    const disclosedId = disclose(_auctionId);
+    
+    // Verify auction exists and is open
+    assert(auctions.member(disclosedId), "Auction does not exist");
+    const auction = auctions.lookup(disclosedId);
+    assert(auction.status == AuctionStatus.open, "Auction not open");
+    
+    // Check if auction has expired
+    const currentTime = current_block_time();
+    const isExpired = confirm_auction_expiration(auction.auctionEndTime, currentTime);
+    assert(isExpired, "Auction time not expired");
+    
+    // Get all bids for this auction
+    const allBids = getAllBids(disclosedId);
+    
+    // Determine the winner using witness function
+    const winnerId = findHighestBidder(allBids);
+    
+    // Close the auction and set the winner
+    const updatedAuction = Auction{
+        ...auction,
+        status: AuctionStatus.closed,
+        currentWinner: disclose(winnerId)
+    };
+    
+    auctions.insert(disclosedId, updatedAuction);
+}
+
+// Allow non-winners to withdraw their bids
+export circuit withdrawBid(_auctionId: Bytes<32>): [] {
+    const disclosedId = disclose(_auctionId);
+    
+    // Verify auction exists and is closed
+    assert(auctions.member(disclosedId), "Auction does not exist");
+    const auction = auctions.lookup(disclosedId);
+    assert(auction.status == AuctionStatus.closed, "Auction not closed");
+    
+    // Verify caller is NOT the winner
+    const callerId = generateBidderPK(disclose(local_secret_key()));
+    assert(disclose(callerId) != auction.currentWinner, "Winner cannot withdraw");
+    
+    // Get caller's bid amount (witness function)
+    const callerBidAmount = getBidAmount(disclosedId, callerId);
+    
+    // Verify caller has a valid bid commitment
+    const isValidBid = verifyBidCommitment(
+        callerId,
+        callerBidAmount,
+        disclosedId,
+        local_secret_key()
+    );
+    assert(isValidBid, "Invalid bid commitment");
+    
+    // Get locked funds for this auction
+    assert(auctionFunds.member(auction.coinType), "No funds found for this auction");
+    const lockedFunds = auctionFunds.lookup(auction.coinType);
+    
+    // Send the caller's bid amount back to them
+    const sendResult = send(
+        lockedFunds,
+        left<ZswapCoinPublicKey, ContractAddress>(ownPublicKey()),
+        disclose(callerBidAmount)
+    );
+    
+    // Update locked funds with remaining amount
+    if (sendResult.change.is_some) {
+        // Convert CoinInfo to QualifiedCoinInfo for storage
+        const qualifiedCoin = QualifiedCoinInfo{
+            nonce: sendResult.change.value.nonce,
+            color: sendResult.change.value.color,
+            value: sendResult.change.value.value,
+            mt_index: default<Uint<64>>
+        };
+        auctionFunds.insert(auction.coinType, qualifiedCoin);
+    } else {
+        auctionFunds.remove(auction.coinType);
+    }
+}
+
+// Allow winner to pay their bid and claim the item
+export circuit claimWinningBid(_auctionId: Bytes<32>): [] {
+    const disclosedId = disclose(_auctionId);
+    
+    // Verify auction exists and is closed
+    assert(auctions.member(disclosedId), "Auction does not exist");
+    const auction = auctions.lookup(disclosedId);
+    assert(auction.status == AuctionStatus.closed, "Auction not closed");
+    
+    // Verify caller is the winner
+    const callerId = generateBidderPK(disclose(local_secret_key()));
+    assert(disclose(callerId) == auction.currentWinner, "Not the winner");
+    
+    // Get winner's bid amount (witness function)
+    const winnerBidAmount = getBidAmount(disclosedId, callerId);
+    
+    // Verify winner has a valid bid commitment
+    const isValidBid = verifyBidCommitment(
+        callerId,
+        winnerBidAmount,
+        disclosedId,
+        local_secret_key()
+    );
+    assert(isValidBid, "Invalid bid commitment");
+    
+    // Get locked funds for this auction
+    assert(auctionFunds.member(auction.coinType), "No funds found for this auction");
+    const lockedFunds = auctionFunds.lookup(auction.coinType);
+    
+    // Send winner's bid amount to auction owner
+    const sendResult = send(
+        lockedFunds,
+        right<ZswapCoinPublicKey, ContractAddress>(kernel.self()),
+        disclose(winnerBidAmount)
+    );
+    
+    // Update locked funds with remaining amount
+    if (sendResult.change.is_some) {
+        // Convert CoinInfo to QualifiedCoinInfo for storage
+        const qualifiedCoin = QualifiedCoinInfo{
+            nonce: sendResult.change.value.nonce,
+            color: sendResult.change.value.color,
+            value: sendResult.change.value.value,
+            mt_index: default<Uint<64>>
+        };
+        auctionFunds.insert(auction.coinType, qualifiedCoin);
+    } else {
+        auctionFunds.remove(auction.coinType);
+    }
+    
+    // Mark auction as settled
+    const updatedAuction = Auction{
+        ...auction,
+        status: AuctionStatus.settled
+    };
+    
+    auctions.insert(disclosedId, updatedAuction);
+}
+
+// Helper circuit to get auction info (without revealing bid amounts)
+export circuit getAuctionInfo(_auctionId: Bytes<32>): Auction {
+    const disclosedId = disclose(_auctionId);
+    assert(auctions.member(disclosedId), "Auction does not exist");
+    return auctions.lookup(disclosedId);
+}
+
+// Helper circuit to check if user has committed a bid
+export circuit hasCommittedBid(): Boolean {
+    const auctionId = local_auction_id();
+    const secretKey = local_secret_key();
+    const bidderId = generateBidderPK(disclose(secretKey));
+    const bidAmount = local_bid_amount();
+    
+    const commitment = generateBidCommitment(
+        bidderId,
+        bidAmount,
+        auctionId,
+        secretKey
+    );
+    
+    const path = disclose(findBidCommitment(disclose(commitment)));
+    return bidCommitments.checkRoot(merkleTreePathRoot<100, Bytes<32>>(path));
+}
